@@ -1,0 +1,425 @@
+name: Nile Archive - Hybrid Storage
+'on':
+  workflow_dispatch:
+  schedule:
+    - cron: '17,47 * * * *'
+permissions:
+  contents: write
+  id-token: write
+concurrency:
+  group: nile-hybrid-archive
+  cancel-in-progress: false
+jobs:
+  archive:
+    if: ${{ github.repository == 'katemkoo/Nile-Store-Apps' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Prepare trusted scanner and archive worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/nile-archive"
+          cd "$RUNNER_TEMP/nile-archive"
+          cat > scan.py <<'NILE_SCAN_PY'
+          #!/usr/bin/env python3
+          """Nile Protect 0.6.1: bounded static APK checks. Never executes APK contents."""
+          import argparse, hashlib, json, re, stat, subprocess, tempfile, zipfile
+          from pathlib import Path, PurePosixPath
+          from datetime import datetime, timezone
+
+          MAX_APK=250*1024**2
+          MAX_EXPANDED=1024**3
+          ABIS={'arm64-v8a','armeabi-v7a','x86','x86_64','riscv64','armeabi','mips','mips64'}
+          SENSITIVE={
+           'READ_SMS','RECEIVE_SMS','SEND_SMS','RECEIVE_MMS','READ_CALL_LOG','WRITE_CALL_LOG','PROCESS_OUTGOING_CALLS',
+           'READ_CONTACTS','WRITE_CONTACTS','RECORD_AUDIO','CAMERA','ACCESS_FINE_LOCATION','ACCESS_COARSE_LOCATION',
+           'ACCESS_BACKGROUND_LOCATION','READ_PHONE_STATE','READ_PHONE_NUMBERS','CALL_PHONE','ANSWER_PHONE_CALLS',
+           'MANAGE_EXTERNAL_STORAGE','REQUEST_INSTALL_PACKAGES','DELETE_PACKAGES','QUERY_ALL_PACKAGES','SYSTEM_ALERT_WINDOW',
+           'BIND_ACCESSIBILITY_SERVICE','BIND_DEVICE_ADMIN','BIND_NOTIFICATION_LISTENER_SERVICE','BIND_VPN_SERVICE',
+           'READ_MEDIA_IMAGES','READ_MEDIA_VIDEO','READ_MEDIA_AUDIO','READ_EXTERNAL_STORAGE','WRITE_EXTERNAL_STORAGE',
+           'REQUEST_IGNORE_BATTERY_OPTIMIZATIONS','RECEIVE_BOOT_COMPLETED','PACKAGE_USAGE_STATS','USE_FULL_SCREEN_INTENT',
+           'BODY_SENSORS','BODY_SENSORS_BACKGROUND','READ_CALENDAR','WRITE_CALENDAR','GET_ACCOUNTS'}
+
+          def record(r,name,status,detail):r['checks'].append({'name':name,'status':status,'detail':detail})
+          def sha256(p):
+           with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def inspect_zip(p):
+           with zipfile.ZipFile(p) as z:
+            entries=z.infolist(); seen=set(); total=0; abis=set(); dex=[]; embedded=[]
+            if not entries or len(entries)>30000:raise ValueError('ZIP entry count outside limits')
+            for i in entries:
+             n=i.filename; path=PurePosixPath(n); mode=stat.S_IFMT(i.external_attr>>16)
+             if (not n or path.is_absolute() or any(x in ('','..','.') for x in n.rstrip('/').split('/')) or '\\' in n or ':' in n or any(ord(c)<32 for c in n) or mode not in (0,stat.S_IFREG,stat.S_IFDIR) or i.flag_bits&1):raise ValueError('unsafe ZIP entry')
+             if path.as_posix() in seen:raise ValueError('duplicate ZIP entry')
+             seen.add(path.as_posix());total+=i.file_size
+             if total>MAX_EXPANDED or i.file_size>MAX_EXPANDED:raise ValueError('expanded ZIP exceeds limit')
+             if len(path.parts)==3 and path.parts[0]=='lib' and n.endswith('.so'):abis.add(path.parts[1])
+             if re.fullmatch(r'classes(?:[2-9]|[1-9][0-9]+)?\.dex',n):dex.append(n)
+             if n.lower().endswith(('.apk','.jar','.dex','.exe','.sh')) and n not in dex:embedded.append(n)
+            if 'AndroidManifest.xml' not in seen:raise ValueError('manifest missing')
+            if not abis<=ABIS:raise ValueError('unknown native ABI')
+            bad=z.testzip()
+            if bad is not None:raise ValueError('CRC integrity check failed')
+            return {'entries':len(entries),'expandedBytes':total,'abis':sorted(abis),'dexCount':len(dex),'embeddedExecutableLikeFiles':embedded[:100],'embeddedCount':len(embedded)}
+
+          def tool(cmd):
+           # SDK tools parse untrusted bytes, but no APK code is run. Keep captured output bounded.
+           with tempfile.TemporaryFile() as f:
+            import resource
+            def limits():resource.setrlimit(resource.RLIMIT_FSIZE,(8*1024**2,8*1024**2))
+            p=subprocess.run(cmd,stdout=f,stderr=subprocess.STDOUT,timeout=90,check=False,preexec_fn=limits)
+            f.seek(0); return p.returncode,f.read(8*1024**2).decode('utf-8','replace')
+
+          def parse_badging(s):
+           line=next((x for x in s.splitlines() if x.startswith('package: ')),None)
+           if not line:raise ValueError('package metadata unavailable')
+           fields=dict(re.findall(r"([A-Za-z][A-Za-z0-9]*)='([^'\r\n]*)'",line))
+           pkg=fields.get('name',''); ver=fields.get('versionCode',''); vn=fields.get('versionName','')
+           if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+',pkg) or not ver.isdigit() or not 1<=int(ver)<=9007199254740991 or not vn:raise ValueError('invalid manifest package/version')
+           def sdk(prefix,required=False):
+            m=re.search(r'^'+prefix+r":'([0-9]+)'\s*$",s,re.M)
+            if not m:
+             if required:raise ValueError('numeric '+prefix+' unavailable')
+             return None
+            return int(m.group(1))
+           label=re.search(r"^application-label:'([^\r\n]*)'\s*$",s,re.M)
+           return {'packageName':pkg,'versionCode':int(ver),'versionName':vn,'name':label.group(1) if label else pkg,'minSdk':sdk('sdkVersion',True),'targetSdk':sdk('targetSdkVersion'),'debuggable':bool(re.search(r'^application-debuggable\b',s,re.M))}
+
+          def parse_permissions(s):
+           if not re.search(r'^package:',s,re.M):raise ValueError('permissions output unavailable')
+           return sorted(set(re.findall(r"^uses-permission(?:-sdk-\d+)?:\s*(?:name=)?'([^'\r\n]+)'",s,re.M)))
+
+          def parse_certs(s):
+           result=sorted(set(x.lower().replace(':','') for x in re.findall(r'^Signer #\d+ certificate SHA-256 digest:\s*([0-9a-fA-F:]+)\s*$',s,re.M)))
+           if not result or any(not re.fullmatch('[0-9a-f]{64}',x) for x in result):raise ValueError('verified signer fingerprint unavailable')
+           return result
+
+          def scan(p,expected='',aapt2=None,apksigner=None,url='',previous_signer=''):
+           r={'schemaVersion':1,'scannerVersion':'0.6.1','scannedAt':datetime.now(timezone.utc).isoformat(),'sourceUrl':url,'checks':[],'metadata':{},'permissions':[],'riskIndicators':[],'signerSha256':[],'decision':'incomplete','limitations':['Static checks only; no malware verdict, dynamic analysis, or guarantee of safety.','Sensitive permissions are indicators for manual review, not proof of malicious behavior.']}
+           try:
+            size=p.stat().st_size
+            if not 0<size<=MAX_APK:raise ValueError('APK size outside 1–250 MiB')
+            digest=sha256(p);r['metadata'].update(bytes=size,sha256=digest)
+            record(r,'sha256','pass','Computed SHA-256')
+            if expected:record(r,'expected_sha256','pass' if digest==expected.lower() else 'fail','Matches supplied hash' if digest==expected.lower() else 'Supplied hash mismatch')
+            else:record(r,'expected_sha256','not_requested','No prior expected hash supplied')
+            archive=inspect_zip(p);r['archive']=archive;r['metadata']['abis']=archive['abis'];record(r,'zip_integrity','pass','ZIP bounds, unique safe paths and CRC verified')
+           except Exception as e:
+            record(r,'archive','fail',str(e));r['decision']='failed';return r
+           if not aapt2 or not apksigner:
+            record(r,'android_sdk','incomplete','Android build tools not available; signature and manifest not verified');r['decision']='failed' if any(c['status']=='fail' for c in r['checks']) else 'incomplete';return r
+           try:
+            code,out=tool([str(apksigner),'verify','--verbose','--print-certs',str(p)])
+            if code:raise ValueError('apksigner rejected APK (exit '+str(code)+')')
+            r['signerSha256']=parse_certs(out);record(r,'signature','pass','Android APK signature verified')
+            if previous_signer:record(r,'signer_continuity','pass' if r['signerSha256']==[previous_signer.lower()] else 'fail','Compared against supplied previous single signer; key rotation requires manual review')
+            else:record(r,'signer_continuity','not_requested','No previous signer supplied; update continuity not assessed')
+           except Exception as e:record(r,'signature','fail',str(e))
+           try:
+            code,out=tool([str(aapt2),'dump','badging',str(p)])
+            if code:raise ValueError('aapt2 badging failed')
+            r['metadata'].update(parse_badging(out));record(r,'manifest','pass','Package and version extracted using Android SDK')
+            if r['metadata']['debuggable']:r['riskIndicators'].append('Application marked debuggable')
+            code,out=tool([str(aapt2),'dump','permissions',str(p)])
+            if code:raise ValueError('aapt2 permissions failed')
+            r['permissions']=parse_permissions(out);record(r,'permissions','pass','Requested permissions extracted')
+            for perm in r['permissions']:
+             if perm.startswith('android.permission.') and perm.rsplit('.',1)[1] in SENSITIVE:r['riskIndicators'].append('Sensitive permission: '+perm)
+            if archive['embeddedCount']:r['riskIndicators'].append('Embedded executable-like files require review: '+str(archive['embeddedCount']))
+            if archive['abis']:r['riskIndicators'].append('Native libraries present; native code not analyzed')
+           except Exception as e:record(r,'manifest_or_permissions','fail',str(e))
+           r['decision']='failed' if any(c['status']=='fail' for c in r['checks']) else 'review_required'
+           return r
+
+          def main():
+           ap=argparse.ArgumentParser();ap.add_argument('apk',type=Path);ap.add_argument('--expected-sha256',default='');ap.add_argument('--previous-signer',default='');ap.add_argument('--url',default='');ap.add_argument('--aapt2');ap.add_argument('--apksigner');ap.add_argument('--out',type=Path,required=True);ap.add_argument('--allow-incomplete',action='store_true');a=ap.parse_args()
+           for v in (a.expected_sha256,a.previous_signer):
+            if v and not re.fullmatch('[a-fA-F0-9]{64}',v):ap.error('expected hash must be exactly 64 hexadecimal characters')
+           r=scan(a.apk,a.expected_sha256,a.aapt2,a.apksigner,a.url,a.previous_signer);a.out.write_text(json.dumps(r,ensure_ascii=False,indent=2)+'\n',encoding='utf-8');print('Nile Protect decision:',r['decision']);return 0 if r['decision']=='review_required' or (a.allow_incomplete and r['decision']=='incomplete') else 1
+          if __name__=='__main__':raise SystemExit(main())
+          NILE_SCAN_PY
+          cat > test_scan.py <<'NILE_TEST_SCAN_PY'
+          import tempfile, unittest, zipfile, warnings
+          from pathlib import Path
+          from unittest.mock import patch
+          from scan import scan, inspect_zip, parse_badging,parse_permissions,parse_certs,sha256
+          BADGING="package: name='com.example.app' versionCode='7' versionName='1.0'\nsdkVersion:'29'\ntargetSdkVersion:'35'\napplication-label:'Example'\n"
+          PERMS="package: com.example.app\nuses-permission: name='android.permission.READ_SMS'\n"
+          CERT='Signer #1 certificate SHA-256 digest: '+'a'*64+'\n'
+          class Tests(unittest.TestCase):
+           def setUp(self):self.t=tempfile.TemporaryDirectory();self.p=Path(self.t.name)/'a.apk'
+           def tearDown(self):self.t.cleanup()
+           def make(self,extra=()):
+            with zipfile.ZipFile(self.p,'w') as z:
+             z.writestr('AndroidManifest.xml',b'fixture only');z.writestr('classes.dex',b'test')
+             for k,v in extra:z.writestr(k,v)
+           def test_archive(self):self.make([('lib/arm64-v8a/libtest.so',b'1')]);self.assertEqual(inspect_zip(self.p)['abis'],['arm64-v8a'])
+           def test_traversal(self):self.make([('../evil',b'1')]);self.assertEqual(scan(self.p)['decision'],'failed')
+           def test_duplicate(self):
+            with warnings.catch_warnings():warnings.simplefilter('ignore');self.make([('classes.dex',b'2')])
+            self.assertEqual(scan(self.p)['decision'],'failed')
+           def test_badzip(self):self.p.write_bytes(b'broken');self.assertEqual(scan(self.p)['decision'],'failed')
+           def test_missing_sdk(self):self.make();self.assertEqual(scan(self.p)['decision'],'incomplete')
+           def test_hash_mismatch_without_sdk(self):self.make();self.assertEqual(scan(self.p,"0"*64)["decision"],"failed")
+           def test_badging(self):self.assertEqual(parse_badging(BADGING)['versionCode'],7)
+           def test_permissions(self):self.assertEqual(parse_permissions(PERMS),['android.permission.READ_SMS'])
+           def test_certs(self):self.assertEqual(parse_certs(CERT),['a'*64])
+           @patch('scan.tool',side_effect=[(0,CERT),(0,BADGING),(0,PERMS)])
+           def test_review(self,t):self.make();r=scan(self.p,sha256(self.p),'aapt2','apksigner');self.assertEqual(r['decision'],'review_required');self.assertIn('Sensitive permission: android.permission.READ_SMS',r['riskIndicators'])
+           @patch('scan.tool',side_effect=[(1,'bad sig'),(0,BADGING),(0,PERMS)])
+           def test_bad_signature(self,t):self.make();self.assertEqual(scan(self.p,'','a','s')['decision'],'failed')
+           @patch('scan.tool',side_effect=[(0,CERT),(0,BADGING),(0,PERMS)])
+           def test_hash_mismatch(self,t):self.make();self.assertEqual(scan(self.p,'0'*64,'a','s')['decision'],'failed')
+           @patch('scan.tool',side_effect=[(0,CERT),(0,BADGING),(0,PERMS)])
+           def test_signer_mismatch(self,t):self.make();self.assertEqual(scan(self.p,'','a','s',previous_signer='b'*64)['decision'],'failed')
+          if __name__=='__main__':unittest.main()
+          NILE_TEST_SCAN_PY
+          cat > worker.py <<'NILE_WORKER_PY'
+          import hashlib, json, os, re, subprocess, sys, urllib.parse, urllib.request, warnings, time
+          from pathlib import Path
+
+          BASE='https://aqwrvnbqbfkmrmgljyhd.supabase.co'
+          ENDPOINT=BASE+'/functions/v1/nile-archive-worker'
+          REPO='katemkoo/Nile-Store-Apps'
+          AUD='nile-archive-aqwrvnbqbfkmrmgljyhd'
+          FILES=('app.apk','icon.png','screen1.jpg','screen2.jpg','screen3.jpg')
+          INPUTS=('app.apk','icon.img','screen1.img','screen2.img','screen3.img')
+          MAX={'app.apk':50_000_000,**{n:2_000_000 for n in FILES[1:]}}
+
+          class WorkerError(Exception): pass
+
+          def request(url, headers=None, data=None, method=None, max_size=400_000, dest=None):
+              req=urllib.request.Request(url,headers=headers or {},data=data,method=method)
+              try:
+                  with urllib.request.urlopen(req,timeout=90) as res:
+                      if dest is None:
+                          raw=res.read(max_size+1)
+                          if len(raw)>max_size: raise WorkerError('Response exceeds limit')
+                          return raw
+                      total=0
+                      with dest.open('wb') as out:
+                          while chunk:=res.read(256*1024):
+                              total+=len(chunk)
+                              if total>max_size:raise WorkerError('File exceeds limit')
+                              out.write(chunk)
+              except WorkerError:raise
+              except Exception:raise WorkerError('Network/API request failed; no deletion performed') from None
+
+          def rpc(action,data=None):
+              uri=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'];uri+=('&' if '?' in uri else '?')+urllib.parse.urlencode({'audience':AUD})
+              oid=json.loads(request(uri,{'Authorization':'Bearer '+os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']}))['value']
+              return json.loads(request(ENDPOINT,{'Authorization':'Bearer '+oid,'Content-Type':'application/json'},json.dumps({'action':action,'data':data or {}},separators=(',',':')).encode(),'POST'))
+
+          def info(p):
+              with p.open('rb') as f:return {'bytes':p.stat().st_size,'sha256':hashlib.file_digest(f,'sha256').hexdigest()}
+
+          def validate_manifest(m):
+              if not isinstance(m,dict) or set(m)!=set(FILES):raise WorkerError('Invalid asset list')
+              for n,v in m.items():
+                  if not isinstance(v,dict) or set(v)!={'bytes','sha256'} or type(v['bytes']) is not int or not 0<v['bytes']<=MAX[n] or not re.fullmatch('[0-9a-f]{64}',v['sha256']):raise WorkerError('Invalid asset metadata')
+
+          def safe_tag(job):
+              bid=job.get('id','');tag=job.get('tag','')
+              if not re.fullmatch('[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',bid) or tag!='nile-'+bid:raise WorkerError('Invalid job identity')
+              return tag
+
+          def gh_api(path,method='GET',payload=None,output=None,headers=()):
+              cmd=['gh','api','--method',method,*[v for h in headers for v in ('-H',h)],path]
+              if payload is not None:cmd+=['--input','-']
+              try:
+                  if output is not None:
+                      with output.open('wb') as f:subprocess.run(cmd,input=None,stdout=f,stderr=subprocess.DEVNULL,timeout=180,check=True)
+                      return None
+                  res=subprocess.run(cmd,input=json.dumps(payload).encode() if payload is not None else None,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=90,check=True)
+                  return json.loads(res.stdout)
+              except Exception:raise WorkerError('GitHub API operation failed') from None
+
+          def find_release(tag):
+              # List endpoint includes drafts for a token with push access.
+              cmd=['gh','api','--paginate','--slurp',f'repos/{REPO}/releases?per_page=100']
+              try:pages=json.loads(subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=120,check=True).stdout)
+              except Exception:raise WorkerError('Cannot list GitHub releases') from None
+              found=[r for page in pages for r in page if r['tag_name']==tag]
+              if len(found)>1:raise WorkerError('Duplicate archive tags')
+              return found[0] if found else None
+
+          def release_info(rid):
+              if type(rid) is not int or rid<=0:raise WorkerError('Invalid release ID')
+              return gh_api(f'repos/{REPO}/releases/{rid}')
+
+          def create_draft(tag):
+              return gh_api(f'repos/{REPO}/releases','POST',{'tag_name':tag,'target_commitish':os.environ['GITHUB_SHA'],'name':'Nile Store '+tag,'body':'Reviewed Nile Store APK and artwork. Catalog publication requires separate approval.','draft':True,'prerelease':False,'make_latest':'false'})
+
+          def upload_asset(release,n,p):
+              rid=release['id'];url=f'https://uploads.github.com/repos/{REPO}/releases/{rid}/assets?'+urllib.parse.urlencode({'name':n})
+              mime='application/vnd.android.package-archive' if n.endswith('.apk') else 'image/png' if n.endswith('.png') else 'image/jpeg'
+              # Fixed HTTPS host; token never sent to a developer-supplied URL.
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,*args,**kwargs):return None
+              req=urllib.request.Request(url,data=p.read_bytes(),headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Content-Type':mime,'Accept':'application/vnd.github+json'},method='POST')
+              try:
+                  with urllib.request.build_opener(NoRedirect()).open(req,timeout=180) as r: a=json.load(r)
+              except Exception:raise WorkerError('GitHub asset upload failed; original retained') from None
+              if a.get('name')!=n or a.get('size')!=p.stat().st_size or a.get('state')!='uploaded':raise WorkerError('GitHub asset metadata mismatch')
+
+          def verify_draft(release,manifest,root):
+              release=release_info(release['id']);actual={a['name']:a for a in release.get('assets',[])}
+              if set(actual)!=set(FILES):raise WorkerError('Archive asset set mismatch')
+              for n,v in manifest.items():
+                  a=actual[n]
+                  if a.get('state')!='uploaded' or a.get('size')!=v['bytes']:raise WorkerError('Draft asset size mismatch')
+                  if a.get('digest') and a['digest']!='sha256:'+v['sha256']:raise WorkerError('Draft digest mismatch')
+                  p=root/('verify-'+n)
+                  gh_api(f"repos/{REPO}/releases/assets/{int(a['id'])}",output=p,headers=('Accept: application/octet-stream',))
+                  if info(p)!=v:raise WorkerError('Draft asset download verification failed')
+                  p.unlink()
+              return release
+
+          def verify_public(tag,manifest,root):
+              for n,v in manifest.items():
+                  p=root/('public-'+n);url=f'https://github.com/{REPO}/releases/download/{tag}/{n}'
+                  for attempt in range(3):
+                      try:
+                          request(url,max_size=v['bytes'],dest=p)
+                          if info(p)!=v:raise WorkerError('Public asset hash mismatch')
+                          break
+                      except WorkerError:
+                          if attempt==2:raise
+                          time.sleep(5*(attempt+1))
+                  p.unlink()
+
+          def compress(src,dest,icon):
+              from PIL import Image, ImageOps
+              Image.MAX_IMAGE_PIXELS=16_000_000
+              with warnings.catch_warnings():
+                  warnings.simplefilter('error',Image.DecompressionBombWarning)
+                  with Image.open(src) as im:
+                      if im.format not in ('PNG','JPEG','WEBP') or getattr(im,'n_frames',1)!=1 or im.width*im.height>16_000_000:raise WorkerError('Invalid image')
+                      im.verify()
+                  with Image.open(src) as im:
+                      im=ImageOps.exif_transpose(im);im.thumbnail((512,512) if icon else (1280,1920),Image.Resampling.LANCZOS)
+                      if icon:
+                          im.convert('RGBA').save(dest,format='PNG',optimize=True)
+                      else:
+                          rgba=im.convert('RGBA');bg=Image.new('RGB',rgba.size,'white');bg.paste(rgba,mask=rgba.getchannel('A'));bg.save(dest,format='JPEG',quality=85,optimize=True)
+              if not 0<dest.stat().st_size<=2_000_000:raise WorkerError('Compressed image exceeds limit')
+
+          def download_stage(job,root):
+              if set(job.get('downloads',{}))!=set(INPUTS) or set(job.get('sizes',{}))!=set(INPUTS):raise WorkerError('Invalid input file list')
+              for n in INPUTS:
+                  url=job['downloads'][n];parsed=urllib.parse.urlsplit(url)
+                  if parsed.scheme!='https' or parsed.netloc!='aqwrvnbqbfkmrmgljyhd.supabase.co' or not parsed.path.startswith('/storage/v1/object/sign/') or not parsed.path.endswith('/'+n):raise WorkerError('Invalid download location')
+                  size=job['sizes'][n];limit=50_000_000 if n=='app.apk' else 2_000_000
+                  if type(size) is not int or not 0<size<=limit:raise WorkerError('Invalid source size')
+                  request(url,max_size=size,dest=root/n)
+                  if (root/n).stat().st_size!=size:raise WorkerError('Source size mismatch')
+
+          def compare_metadata(report,metadata):
+              fields=('packageName','versionCode','versionName','minSdk','bytes','sha256')
+              a=report.get('metadata',{})
+              return all(a.get(k)==metadata.get(k) for k in fields) and sorted(a.get('abis',[]))==sorted(metadata.get('abis',[]))
+
+          def fail_report(r,name,msg):
+              r['decision']='failed';r['checks'].append({'name':name,'status':'fail','detail':msg})
+
+          def stage(job,root):
+              from scan import scan
+              tag=safe_tag(job);expected_url=f'https://github.com/{REPO}/releases/download/{tag}/app.apk'
+              if job.get('url')!=expected_url:raise WorkerError('Invalid APK destination')
+              download_stage(job,root)
+              sdk=Path(os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or '')/'build-tools'/'35.0.0'
+              if not (sdk/'apksigner').is_file() or not (sdk/'aapt2').is_file():raise WorkerError('Android SDK tools unavailable')
+              report=scan(root/'app.apk',expected=job['metadata']['sha256'],aapt2=sdk/'aapt2',apksigner=sdk/'apksigner',url=expected_url)
+              if report['decision']=='review_required' and not compare_metadata(report,job['metadata']):fail_report(report,'metadata_match','Declared APK metadata differs from inspected APK')
+              if report['decision']=='review_required':
+                  try:
+                      for src,dst in zip(INPUTS[1:],FILES[1:]):compress(root/src,root/dst,dst=='icon.png')
+                      report['checks'].append({'name':'artwork','status':'pass','detail':'Four images decoded and re-encoded without metadata'})
+                  except Exception:fail_report(report,'artwork','One or more images could not be decoded safely')
+              if report['decision']!='review_required':
+                  rpc('stage',{'id':job['id'],'report':report,'assets':{}});print('Scan failed; originals retained for admin review.');return
+              manifest={n:info(root/n) for n in FILES};validate_manifest(manifest)
+              r=find_release(tag) or create_draft(tag)
+              if r.get('draft') is not True:raise WorkerError('Unexpected published release; originals retained')
+              r=release_info(r['id']);existing={a['name']:a for a in r.get('assets',[])}
+              if set(existing)-set(FILES):raise WorkerError('Unexpected draft assets')
+              for n in FILES:
+                  if n not in existing:upload_asset(r,n,root/n)
+                  elif existing[n].get('size')!=manifest[n]['bytes']:raise WorkerError('Existing asset differs; no overwrite')
+              verify_draft(r,manifest,root)
+              result=rpc('stage',{'id':job['id'],'report':report,'assets':manifest})
+              if result.get('state')!='review':print('Server blocked approval; draft remains private.');return
+              print('Draft transfer and scan verified. Waiting for admin approval.')
+
+          def publish(job,root):
+              tag=safe_tag(job);manifest=job['assets'];validate_manifest(manifest)
+              r=find_release(tag)
+              if not r:raise WorkerError('Draft release missing')
+              if r.get('draft'):
+                  r=verify_draft(r,manifest,root)
+                  gh_api(f"repos/{REPO}/releases/{r['id']}",'PATCH',{'draft':False,'make_latest':'false'})
+              verify_public(tag,manifest,root)
+              r=rpc('verified',{'id':job['id'],'assets':manifest})
+              if r.get('ok') is not True:raise WorkerError('Verification acknowledgment missing')
+              print('Public asset verification complete. Admin can publish catalog and reclaim intake space.')
+
+          def main():
+              root=Path.cwd()
+              if sys.argv[1]=='claim':
+                  job=rpc('claim');phase=job.get('phase')
+                  if phase not in ('idle','stage','publish'):raise WorkerError('Unknown queue phase')
+                  (root/'job.json').write_text(json.dumps(job),encoding='utf-8');os.chmod(root/'job.json',0o600)
+                  with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('phase='+phase+'\n')
+                  print('Queue phase:',phase)
+              elif sys.argv[1]=='work':
+                  job=json.loads((root/'job.json').read_text());phase=job['phase']
+                  if phase=='stage':stage(job,root)
+                  elif phase=='publish':publish(job,root)
+                  else:raise WorkerError('No active job')
+
+          if __name__=='__main__':
+              try:main()
+              except WorkerError as e:print(str(e),file=sys.stderr);sys.exit(1)
+              except Exception:print('Archive worker failed; originals retained.',file=sys.stderr);sys.exit(1)
+          NILE_WORKER_PY
+      - name: Claim next approved job
+        id: claim
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/nile-archive"
+          /usr/bin/python3 worker.py claim
+      - name: Prepare Android tools and image decoder only if needed
+        if: ${{ steps.claim.outputs.phase == 'stage' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$sdk"
+          if [[ ! -x "$sdk/build-tools/35.0.0/apksigner" || ! -x "$sdk/build-tools/35.0.0/aapt2" ]]; then
+            sdkmanager 'build-tools;35.0.0' >/dev/null
+          fi
+          test -x "$sdk/build-tools/35.0.0/apksigner"
+          test -x "$sdk/build-tools/35.0.0/aapt2"
+          if ! /usr/bin/python3 -c 'import PIL' >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends python3-pil
+          fi
+          cd "$RUNNER_TEMP/nile-archive"
+          /usr/bin/python3 -m unittest -q
+      - name: Transfer verified draft or publish explicitly approved release
+        if: ${{ steps.claim.outputs.phase == 'stage' || steps.claim.outputs.phase == 'publish' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/nile-archive"
+          /usr/bin/python3 worker.py work
+      - name: Remove private runner scratch files
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          rm -rf -- "$RUNNER_TEMP/nile-archive"
