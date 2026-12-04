@@ -1,0 +1,177 @@
+name: Halatak Store - Signed Release APK
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'Halatak-v*-Store-source.zip'
+      - 'app/**'
+      - 'build.gradle'
+      - 'settings.gradle'
+      - 'gradle.properties'
+      - '.github/workflows/halatak-store.yml'
+  workflow_dispatch:
+    inputs:
+      project_zip:
+        description: 'Source ZIP at repository root (empty = latest Store ZIP or root source)'
+        type: string
+        required: false
+      live_ads:
+        description: 'Use real AdMob unit IDs (only after test and approval checks)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Detect Halatak source
+        env:
+          SOURCE_ZIP: ${{ inputs.project_zip }}
+        run: |
+          python3 - <<'PY2'
+          import pathlib, os, re, zipfile, stat
+          root = pathlib.Path.cwd().resolve()
+          work = pathlib.Path(os.environ['RUNNER_TEMP']) / 'halatak-source'
+          hint = os.environ.get('SOURCE_ZIP', '').strip()
+          def version(path):
+              return tuple(int(x) for x in re.search(r'v(\d+\.\d+\.\d+)', path.name)[1].split('.'))
+          candidates = sorted((z for z in root.glob('Halatak-v*-Store-source.zip') if re.search(r'v\d+\.\d+\.\d+',z.name)), key=version)
+          if hint or candidates:
+              source = (root / hint).resolve() if hint else candidates[-1].resolve()
+              if source.parent != root or not re.fullmatch(r'Halatak-v\d+\.\d+\.\d+-Store-source\.zip', source.name):
+                  raise SystemExit('Choose a Halatak Store source ZIP at repository root')
+              work.mkdir(exist_ok=True)
+              with zipfile.ZipFile(source) as archive:
+                  for m in archive.infolist():
+                      if not (work / m.filename).resolve().is_relative_to(work.resolve()) or stat.S_ISLNK(m.external_attr >> 16):
+                          raise SystemExit('Unsafe ZIP entry')
+                  archive.extractall(work)
+          else:
+              work = root
+          for name in ('settings.gradle','app/build.gradle','app/src/main/AndroidManifest.xml'):
+              if not (work/name).is_file(): raise SystemExit('Missing '+name)
+          if "applicationId 'com.statussaver.app'" not in (work/'app/build.gradle').read_text():
+              raise SystemExit('Wrong applicationId')
+          with open(os.environ['GITHUB_ENV'],'a') as f: f.write('PROJECT_DIR='+str(work)+'\n')
+          PY2
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Validate release signing secrets before build
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.HALATAK_KEYSTORE_B64 }}
+          KEY_PASSWORD: ${{ secrets.HALATAK_KEY_PASSWORD }}
+          EXPECTED_SHA256: 3c501621b2d3965fe29ad06003b3908d67f7172c142e2fbf7987ad52fa814699
+        run: |
+          set -euo pipefail
+          # The original password text file ends in a newline. Remove only trailing CR/LF.
+          while [[ "$KEY_PASSWORD" == *$'\r' || "$KEY_PASSWORD" == *$'\n' ]]; do
+            KEY_PASSWORD="${KEY_PASSWORD%?}"
+          done
+          export KEY_PASSWORD
+          if [[ -z "$KEYSTORE_B64" || -z "$KEY_PASSWORD" ]]; then
+            echo '::error::Add HALATAK_KEYSTORE_B64 and HALATAK_KEY_PASSWORD to repository Actions secrets.'
+            exit 1
+          fi
+          umask 077
+          keydir=$(mktemp -d "$RUNNER_TEMP/halatak-key.XXXXXX")
+          trap 'rm -rf "$keydir"' EXIT
+          if ! printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$keydir/halatak.p12"; then
+            echo '::error::HALATAK_KEYSTORE_B64 is not valid Base64. Copy the full original text file.'
+            exit 1
+          fi
+          unset KEYSTORE_B64
+          if ! keytool -exportcert -alias halatak -storetype PKCS12 -keystore "$keydir/halatak.p12" -storepass:env KEY_PASSWORD -file "$keydir/cert.der"; then
+            echo '::error::Cannot open the release keystore or find alias halatak. Check the original key and password secrets.'
+            exit 1
+          fi
+          actual=$(sha256sum "$keydir/cert.der" | cut -d' ' -f1)
+          [[ "$actual" == "$EXPECTED_SHA256" ]] || { echo '::error::Signing certificate does not match Halatak release key'; exit 1; }
+          echo 'Release signing certificate verified.'
+      - name: Install Android SDK
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$sdk" ]; then sdk=$(find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1); fi
+          test -x "$sdk"
+          "$sdk" --sdk_root="$ANDROID_HOME" "platforms;android-35" "build-tools;35.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Build unsigned release APK (R8)
+        env:
+          LIVE_ADS: ${{ inputs.live_ads || false }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          gradle --no-daemon :app:assembleRelease "-PhalatakLiveAds=$LIVE_ADS"
+          test -f app/build/outputs/apk/release/app-release-unsigned.apk
+      - name: Sign and verify release APK
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.HALATAK_KEYSTORE_B64 }}
+          KEY_PASSWORD: ${{ secrets.HALATAK_KEY_PASSWORD }}
+          LIVE_ADS: ${{ inputs.live_ads || false }}
+          EXPECTED_SHA256: 3c501621b2d3965fe29ad06003b3908d67f7172c142e2fbf7987ad52fa814699
+        run: |
+          set -euo pipefail
+          # The original password text file ends in a newline. Remove only trailing CR/LF.
+          while [[ "$KEY_PASSWORD" == *$'\r' || "$KEY_PASSWORD" == *$'\n' ]]; do
+            KEY_PASSWORD="${KEY_PASSWORD%?}"
+          done
+          export KEY_PASSWORD
+          if [[ -z "$KEYSTORE_B64" || -z "$KEY_PASSWORD" ]]; then
+            echo '::error::Add HALATAK_KEYSTORE_B64 and HALATAK_KEY_PASSWORD to repository Actions secrets.'
+            exit 1
+          fi
+          umask 077
+          keydir=$(mktemp -d "$RUNNER_TEMP/halatak-key.XXXXXX")
+          trap 'rm -rf "$keydir"' EXIT
+          if ! printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$keydir/halatak.p12"; then
+            echo '::error::HALATAK_KEYSTORE_B64 is not valid Base64. Copy the full original text file.'
+            exit 1
+          fi
+          unset KEYSTORE_B64
+          if ! keytool -exportcert -alias halatak -storetype PKCS12 -keystore "$keydir/halatak.p12" -storepass:env KEY_PASSWORD -file "$keydir/cert.der"; then
+            echo '::error::Cannot open the release keystore or find alias halatak. Check the original key and password secrets.'
+            exit 1
+          fi
+          actual=$(sha256sum "$keydir/cert.der" | cut -d' ' -f1)
+          [[ "$actual" == "$EXPECTED_SHA256" ]] || { echo '::error::Signing certificate does not match Halatak release key'; exit 1; }
+          echo 'Release signing certificate verified.'
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          mkdir -p "$RUNNER_TEMP/apk-output"
+          version=$(sed -n "s/.*versionName '\([^']*\)'.*/\1/p" "$PROJECT_DIR/app/build.gradle" | head -1)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '::error::Cannot read versionName from app/build.gradle'; exit 1; }
+          mode=test; [[ "$LIVE_ADS" != true ]] || mode=live
+          apk="$RUNNER_TEMP/apk-output/Halatak-v${version}-Store-${mode}.apk"
+          "$tools/zipalign" -P 16 -f 4 "$PROJECT_DIR/app/build/outputs/apk/release/app-release-unsigned.apk" "$keydir/aligned.apk"
+          "$tools/apksigner" sign --ks "$keydir/halatak.p12" --ks-type PKCS12 --ks-key-alias halatak --ks-pass env:KEY_PASSWORD --key-pass env:KEY_PASSWORD --out "$apk" "$keydir/aligned.apk"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/apk-output/signature.txt"
+          grep -qi "certificate SHA-256 digest: $EXPECTED_SHA256" "$RUNNER_TEMP/apk-output/signature.txt" || { echo '::error::APK certificate digest verification failed'; exit 1; }
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          "$tools/aapt" dump badging "$apk" > "$keydir/badging.txt"
+          grep -q "package: name='com.statussaver.app'" "$keydir/badging.txt" || { echo '::error::APK package name verification failed'; exit 1; }
+          if grep -q '^application-debuggable' "$keydir/badging.txt"; then echo '::error::Debuggable APK is not allowed'; exit 1; fi
+          cp "$keydir/badging.txt" "$RUNNER_TEMP/apk-output/apk-info.txt"
+          (cd "$RUNNER_TEMP/apk-output"; sha256sum "$(basename "$apk")" > SHA256SUMS.txt)
+          echo "APK_NAME=$(basename "$apk")" >> "$GITHUB_ENV"
+      - name: Save signed APK to draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="halatak-store-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          release_url=$(gh release create "$tag" "$RUNNER_TEMP/apk-output/$APK_NAME" "$RUNNER_TEMP/apk-output/SHA256SUMS.txt" "$RUNNER_TEMP/apk-output/signature.txt" "$RUNNER_TEMP/apk-output/apk-info.txt" --draft --target "$GITHUB_SHA" --title "$APK_NAME" --notes 'Signed APK. Test on a device and complete store policy checks before publishing.')
+          echo "Draft release: $release_url"
+          printf '### Signed APK ready\n\n[Open draft GitHub Release](%s)\n' "$release_url" >> "$GITHUB_STEP_SUMMARY"
